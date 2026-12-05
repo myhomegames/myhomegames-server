@@ -51,6 +51,24 @@ try {
   exit 1
 }
 
+# Hide the PowerShell host window so only the NotifyIcon is visible (not a taskbar app).
+try {
+  Add-Type -Namespace MyHomeGamesTray -Name Native -MemberDefinition @"
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    public static extern bool ShowWindow(System.IntPtr hWnd, int nCmdShow);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    public static extern System.IntPtr GetConsoleWindow();
+"@ -ErrorAction Stop
+  $consoleHwnd = [MyHomeGamesTray.Native]::GetConsoleWindow()
+  if ($consoleHwnd -ne [IntPtr]::Zero) {
+    [void][MyHomeGamesTray.Native]::ShowWindow($consoleHwnd, 0)
+  }
+  $mainHwnd = (Get-Process -Id $PID).MainWindowHandle
+  if ($mainHwnd -and $mainHwnd -ne [IntPtr]::Zero) {
+    [void][MyHomeGamesTray.Native]::ShowWindow($mainHwnd, 0)
+  }
+} catch {}
+
 if (-not $ScriptDir) {
   Write-TrayErrorLog -Section "Script directory" -Detail "PSScriptRoot and MyInvocation.MyCommand.Path were empty."
   [Console]::Error.WriteLine("MyHomeGames: could not resolve script directory (PSScriptRoot empty).")
@@ -142,10 +160,45 @@ if (Test-Path -LiteralPath $infoPath) {
   $aboutText = "MyHomeGames Server`n`nAPI: $apiBase"
 }
 
+function Test-LocalPortOpen([string]$Port) {
+  $client = $null
+  try {
+    $client = New-Object System.Net.Sockets.TcpClient
+    $iar = $client.BeginConnect("127.0.0.1", [int]$Port, $null, $null)
+    if (-not $iar.AsyncWaitHandle.WaitOne(400)) {
+      return $false
+    }
+    $client.EndConnect($iar)
+    return $true
+  } catch {
+    return $false
+  } finally {
+    if ($client) { try { $client.Close() } catch {} }
+  }
+}
+
+function Find-ListeningPid([string]$Port) {
+  try {
+    $c = Get-NetTCPConnection -LocalPort ([int]$Port) -State Listen -ErrorAction SilentlyContinue |
+      Select-Object -First 1
+    if ($c -and $c.OwningProcess) { return [int]$c.OwningProcess }
+  } catch {}
+  try {
+    $lines = & netstat.exe -ano -p tcp 2>$null
+    foreach ($line in $lines) {
+      if ($line -notmatch 'LISTENING') { continue }
+      if ($line -notmatch ":$Port\s+") { continue }
+      if ($line -match '(\d+)\s*$') { return [int]$Matches[1] }
+    }
+  } catch {}
+  return 0
+}
+
 # Start server process without a console window.
 # The MSIX entry point starts the server itself and sets MYGAMES_SERVER_PID.
 # PowerShell cannot execute other files under WindowsApps (access denied).
 $global:ServerProcess = $null
+$global:OwnsServerProcess = $false
 if ($env:MYGAMES_SERVER_PID) {
   $serverPid = 0
   if ([int]::TryParse($env:MYGAMES_SERVER_PID, [ref]$serverPid) -and $serverPid -gt 0) {
@@ -155,6 +208,42 @@ if ($env:MYGAMES_SERVER_PID) {
       $full = $_.Exception.ToString()
       if ($_.ScriptStackTrace) { $full = $full + [Environment]::NewLine + $_.ScriptStackTrace }
       Write-TrayErrorLog -Section "Could not attach to server process" -Detail $full
+      # Fall through: maybe the HTTP port is already answering from another PID.
+    }
+  }
+}
+
+if (-not $global:ServerProcess -and (Test-LocalPortOpen $httpPort)) {
+  $listenPid = Find-ListeningPid $httpPort
+  if ($listenPid -gt 0) {
+    try {
+      $global:ServerProcess = Get-Process -Id $listenPid -ErrorAction Stop
+    } catch {
+      Write-TrayErrorLog -Section "Port open but PID attach failed" -Detail $_.Exception.ToString()
+    }
+  }
+}
+
+if (-not $global:ServerProcess) {
+  if (Test-LocalPortOpen $httpPort) {
+    # Server already answering but we could not resolve a PID (still show tray).
+    Write-TrayErrorLog -Section "Tray without process handle" -Detail "Port $httpPort is open; tray will not manage the process lifecycle."
+  } else {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $serverExe
+    $psi.WorkingDirectory = $ScriptDir
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $false
+    $psi.RedirectStandardError = $false
+
+    try {
+      $global:ServerProcess = [System.Diagnostics.Process]::Start($psi)
+      $global:OwnsServerProcess = $true
+    } catch {
+      $full = $_.Exception.ToString()
+      if ($_.ScriptStackTrace) { $full = $full + [Environment]::NewLine + $_.ScriptStackTrace }
+      Write-TrayErrorLog -Section "Could not start server process" -Detail $full
       $em = "Could not start server: $($_.Exception.Message)"
       [Console]::Error.WriteLine("MyHomeGames tray: $em")
       [System.Windows.Forms.MessageBox]::Show(
@@ -168,49 +257,42 @@ if ($env:MYGAMES_SERVER_PID) {
   }
 }
 
-if (-not $global:ServerProcess) {
-  $psi = New-Object System.Diagnostics.ProcessStartInfo
-  $psi.FileName = $serverExe
-  $psi.WorkingDirectory = $ScriptDir
-  $psi.UseShellExecute = $false
-  $psi.CreateNoWindow = $true
-  $psi.RedirectStandardOutput = $false
-  $psi.RedirectStandardError = $false
-
-  try {
-    $global:ServerProcess = [System.Diagnostics.Process]::Start($psi)
-  } catch {
-    $full = $_.Exception.ToString()
-    if ($_.ScriptStackTrace) { $full = $full + [Environment]::NewLine + $_.ScriptStackTrace }
-    Write-TrayErrorLog -Section "Could not start server process" -Detail $full
-    $em = "Could not start server: $($_.Exception.Message)"
-    [Console]::Error.WriteLine("MyHomeGames tray: $em")
-    [System.Windows.Forms.MessageBox]::Show(
-      ($em + "`n`nFull details saved to:`n$TrayErrorLog"),
-      "MyHomeGames Server",
-      [System.Windows.Forms.MessageBoxButtons]::OK,
-      [System.Windows.Forms.MessageBoxIcon]::Error
-    ) | Out-Null
-    exit 1
+function New-TrayIcon {
+  # NotifyIcon stays invisible if Icon is null/invalid — always return a real icon.
+  $trayIconPath = Join-Path $ScriptDir "MyHomeGames-Tray.png"
+  if (Test-Path -LiteralPath $trayIconPath) {
+    try {
+      $bmp = [System.Drawing.Bitmap]::FromFile((Resolve-Path -LiteralPath $trayIconPath).Path)
+      $hIcon = $bmp.GetHicon()
+      $fromHandle = [System.Drawing.Icon]::FromHandle($hIcon)
+      # Clone so the icon survives after we free the HICON / dispose the bitmap.
+      $cloned = [System.Drawing.Icon]$fromHandle.Clone()
+      $fromHandle.Dispose()
+      $bmp.Dispose()
+      try {
+        Add-Type -Namespace MyHomeGamesTray -Name IconNative -MemberDefinition @"
+          [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError=true)]
+          public static extern bool DestroyIcon(System.IntPtr hIcon);
+"@ -ErrorAction SilentlyContinue
+        [void][MyHomeGamesTray.IconNative]::DestroyIcon($hIcon)
+      } catch {}
+      return $cloned
+    } catch {
+      Write-TrayErrorLog -Section "Tray PNG icon" -Detail $_.Exception.ToString()
+    }
   }
+  try {
+    $extracted = [System.Drawing.Icon]::ExtractAssociatedIcon($serverExe)
+    if ($extracted) { return $extracted }
+  } catch {}
+  return [System.Drawing.SystemIcons]::Application.Clone()
 }
 
 $notifyIcon = New-Object System.Windows.Forms.NotifyIcon
-# Same graphic as macOS AppIcon - MyHomeGames-Tray.png from the release zip (build copies icon_32x32 from iconset)
-$global:TrayBitmap = $null
-$trayIconPath = Join-Path $ScriptDir "MyHomeGames-Tray.png"
-if (Test-Path -LiteralPath $trayIconPath) {
-  try {
-    $global:TrayBitmap = [System.Drawing.Bitmap]::FromFile((Resolve-Path -LiteralPath $trayIconPath).Path)
-    $notifyIcon.Icon = [System.Drawing.Icon]::FromHandle($global:TrayBitmap.GetHicon())
-  } catch {
-    $notifyIcon.Icon = [System.Drawing.SystemIcons]::Application
-  }
-} else {
-  $notifyIcon.Icon = [System.Drawing.SystemIcons]::Application
-}
-$notifyIcon.Visible = $true
+$global:TrayIcon = New-TrayIcon
+$notifyIcon.Icon = $global:TrayIcon
 $notifyIcon.Text = "MyHomeGames Server - running"
+$notifyIcon.Visible = $true
 
 # --- Start with Windows (default ON; tray checkbox can disable) ---
 $AutostartPrefPath = Join-Path $env:LOCALAPPDATA "MyHomeGames\autostart.enabled"
@@ -337,14 +419,23 @@ $itemExit.add_Click({
   try {
     if ($global:ServerProcess -and -not $global:ServerProcess.HasExited) {
       Stop-Process -Id $global:ServerProcess.Id -Force -ErrorAction SilentlyContinue
+    } else {
+      $listenPid = Find-ListeningPid $httpPort
+      if ($listenPid -gt 0) {
+        Stop-Process -Id $listenPid -Force -ErrorAction SilentlyContinue
+      }
     }
   } catch {}
   $notifyIcon.Visible = $false
-  if ($global:TrayBitmap) {
-    try { $global:TrayBitmap.Dispose() } catch {}
+  if ($global:TrayIcon) {
+    try { $global:TrayIcon.Dispose() } catch {}
   }
   $notifyIcon.Dispose()
-  [System.Windows.Forms.Application]::Exit()
+  if ($global:AppContext) {
+    $global:AppContext.ExitThread()
+  } else {
+    [System.Windows.Forms.Application]::Exit()
+  }
 })
 [void]$menu.Items.Add($itemExit)
 
@@ -354,15 +445,25 @@ $notifyIcon.add_DoubleClick({
   try { Start-Process $frontendUrl } catch {}
 })
 
-# Balloon on start
-$notifyIcon.ShowBalloonTip(
-  4000,
-  "MyHomeGames Server",
-  "Running. API: $apiBase",
-  [System.Windows.Forms.ToolTipIcon]::Info
-)
+# Balloon after the message loop is alive (immediate ShowBalloonTip is often dropped).
+$balloonTimer = New-Object System.Windows.Forms.Timer
+$balloonTimer.Interval = 600
+$balloonTimer.add_Tick({
+  $balloonTimer.Stop()
+  $balloonTimer.Dispose()
+  try {
+    $notifyIcon.Visible = $true
+    $notifyIcon.ShowBalloonTip(
+      4000,
+      "MyHomeGames Server",
+      "Running. API: $apiBase",
+      [System.Windows.Forms.ToolTipIcon]::Info
+    )
+  } catch {}
+})
+$balloonTimer.Start()
 
-# Exit tray if server process exits on its own
+# Exit tray if server process exits on its own (only when we track a process handle).
 $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 2000
 $timer.add_Tick({
@@ -379,4 +480,5 @@ $timer.add_Tick({
 })
 $timer.Start()
 
-[System.Windows.Forms.Application]::Run()
+$global:AppContext = New-Object System.Windows.Forms.ApplicationContext
+[System.Windows.Forms.Application]::Run($global:AppContext)

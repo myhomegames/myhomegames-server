@@ -160,8 +160,8 @@ func findListeningPID(port string) int {
 		port = defaultHTTPPort
 	}
 	script := fmt.Sprintf(
-		"$c = Get-NetTCPConnection -LocalPort %s -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1; if ($c) { $c.OwningProcess }",
-		port,
+		"$c = Get-NetTCPConnection -LocalPort %s -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1; if ($c) { $c.OwningProcess; exit 0 }; netstat -ano -p tcp 2>$null | ForEach-Object { if ($_ -match 'LISTENING' -and $_ -match ':%s\\s+' -and $_ -match '(\\d+)\\s*$') { $Matches[1]; break } }",
+		port, port,
 	)
 	out, err := exec.Command("powershell.exe", "-NoProfile", "-Command", script).Output()
 	if err != nil {
@@ -205,14 +205,13 @@ func main() {
 	}
 
 	port := readHTTPPort(dir)
-	var serverPID int
 	var server *exec.Cmd
+	env := os.Environ()
 
 	if serverListening(port) {
-		// Already answering — attach tray, do not spawn a second process.
-		serverPID = findListeningPID(port)
-		if serverPID <= 0 {
-			return
+		// Already answering — do not spawn a second process; tray attaches by PID/port.
+		if serverPID := findListeningPID(port); serverPID > 0 {
+			env = append(env, fmt.Sprintf("MYGAMES_SERVER_PID=%d", serverPID))
 		}
 	} else {
 		// PowerShell is outside the package, so it cannot CreateProcess another exe
@@ -224,7 +223,7 @@ func main() {
 				"\n\nDetails:\n"+filepath.Join(dataDir(), errLogName))
 			return
 		}
-		serverPID = server.Process.Pid
+		env = append(env, fmt.Sprintf("MYGAMES_SERVER_PID=%d", server.Process.Pid))
 		defer func() {
 			if server.Process != nil {
 				_ = server.Process.Kill()
@@ -237,7 +236,7 @@ func main() {
 		"-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", ps1,
 	)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), fmt.Sprintf("MYGAMES_SERVER_PID=%d", serverPID))
+	cmd.Env = env
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	var stderr, stdout bytes.Buffer
 	cmd.Stderr = &stderr

@@ -276,8 +276,8 @@ func findListeningPID(port string) int {
 		port = defaultHTTPPort
 	}
 	script := fmt.Sprintf(
-		"$c = Get-NetTCPConnection -LocalPort %s -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1; if ($c) { $c.OwningProcess }",
-		port,
+		"$c = Get-NetTCPConnection -LocalPort %s -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1; if ($c) { $c.OwningProcess; exit 0 }; netstat -ano -p tcp 2>$null | ForEach-Object { if ($_ -match 'LISTENING' -and $_ -match ':%s\\s+' -and $_ -match '(\\d+)\\s*$') { $Matches[1]; break } }",
+		port, port,
 	)
 	out, err := exec.Command("powershell.exe", "-NoProfile", "-Command", script).Output()
 	if err != nil {
@@ -336,14 +336,12 @@ func main() {
 	)
 	cmd.Dir = dest
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	// If the HTTP port already answers, attach the tray to that process instead of
-	// letting the PS1 spawn a second server that would fail to bind.
+	// If the HTTP port already answers, pass the PID when known so the PS1 does not
+	// spawn a second server. Tray still starts even if PID lookup fails.
 	port := readHTTPPort(dest)
 	if serverListening(port) {
 		if pid := findListeningPID(port); pid > 0 {
 			cmd.Env = append(os.Environ(), fmt.Sprintf("MYGAMES_SERVER_PID=%d", pid))
-		} else {
-			return
 		}
 	}
 	var stderr, stdout bytes.Buffer
