@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -24,7 +26,13 @@ var payload embed.FS
 // Set at link time: -ldflags "-X main.appVersion=1.2.3"
 var appVersion = "dev"
 
-const errLogName = "MyHomeGames-Server-Tray-errors.log"
+const (
+	errLogName        = "MyHomeGames-Server-Tray-errors.log"
+	instanceMutexName = `Local\MyHomeGames-Server-Tray`
+	defaultHTTPPort   = "4000"
+)
+
+var envPortRe = regexp.MustCompile(`(?m)^\s*(?:HTTP_PORT|PORT)\s*=\s*(\d+)\s*$`)
 
 func appendErrorLog(dir string, section string, body string) {
 	path := filepath.Join(dir, errLogName)
@@ -211,6 +219,77 @@ func extractPayload(dest string) error {
 	})
 }
 
+// trySingleInstance uses a named Windows mutex so a reboot / crash cannot leave a
+// stale lock file. Returns release + true when this process owns the instance.
+func trySingleInstance() (release func(), ok bool) {
+	kernel32 := syscall.NewLazyDLL("kernel32.dll")
+	createMutex := kernel32.NewProc("CreateMutexW")
+	closeHandle := kernel32.NewProc("CloseHandle")
+	setLastError := kernel32.NewProc("SetLastError")
+	name, err := syscall.UTF16PtrFromString(instanceMutexName)
+	if err != nil {
+		return nil, false
+	}
+	_, _, _ = setLastError.Call(0)
+	handle, _, lastErr := createMutex.Call(0, 0, uintptr(unsafe.Pointer(name)))
+	if handle == 0 {
+		return nil, false
+	}
+	const errorAlreadyExists = syscall.Errno(183)
+	if lastErr == errorAlreadyExists {
+		_, _, _ = closeHandle.Call(handle)
+		return nil, false
+	}
+	return func() { _, _, _ = closeHandle.Call(handle) }, true
+}
+
+func readHTTPPort(dir string) string {
+	for _, name := range []string{"MyHomeGames.env", ".env"} {
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			continue
+		}
+		m := envPortRe.FindSubmatch(data)
+		if len(m) == 2 {
+			return string(m[1])
+		}
+	}
+	return defaultHTTPPort
+}
+
+func serverListening(port string) bool {
+	port = strings.TrimSpace(port)
+	if port == "" {
+		port = defaultHTTPPort
+	}
+	conn, err := net.DialTimeout("tcp", "127.0.0.1:"+port, 400*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
+func findListeningPID(port string) int {
+	port = strings.TrimSpace(port)
+	if port == "" {
+		port = defaultHTTPPort
+	}
+	script := fmt.Sprintf(
+		"$c = Get-NetTCPConnection -LocalPort %s -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1; if ($c) { $c.OwningProcess; exit 0 }; netstat -ano -p tcp 2>$null | ForEach-Object { if ($_ -match 'LISTENING' -and $_ -match ':%s\\s+' -and $_ -match '(\\d+)\\s*$') { $Matches[1]; break } }",
+		port, port,
+	)
+	out, err := exec.Command("powershell.exe", "-NoProfile", "-Command", script).Output()
+	if err != nil {
+		return 0
+	}
+	var pid int
+	if _, err := fmt.Sscanf(strings.TrimSpace(string(out)), "%d", &pid); err != nil || pid <= 0 {
+		return 0
+	}
+	return pid
+}
+
 func main() {
 	dest := extractDir()
 	if err := os.MkdirAll(dest, 0755); err != nil {
@@ -218,19 +297,16 @@ func main() {
 		return
 	}
 
-	lockPath := filepath.Join(dest, ".tray-instance.lock")
-	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil {
-		if os.IsExist(err) {
-			showMsg("MyHomeGames Server", "MyHomeGames Server is already running.\nCheck the system tray (near the clock).\n\nIf not, delete:\n"+lockPath)
-			return
-		}
-		showMsg("MyHomeGames Server", "Could not start:\n"+err.Error())
+	// Drop legacy file locks left by older builds (survive reboot and scare users).
+	_ = os.Remove(filepath.Join(dest, ".tray-instance.lock"))
+	_ = os.Remove(filepath.Join(mhgRootDir(), ".msix-tray.lock"))
+
+	release, ok := trySingleInstance()
+	if !ok {
+		// Another tray/launcher is already active — exit quietly.
 		return
 	}
-	_, _ = fmt.Fprintf(lf, "%d", os.Getpid())
-	_ = lf.Close()
-	defer func() { _ = os.Remove(lockPath) }()
+	defer release()
 
 	if err := extractPayload(dest); err != nil {
 		appendErrorLog(dest, "Extract payload", err.Error())
@@ -260,6 +336,14 @@ func main() {
 	)
 	cmd.Dir = dest
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	// If the HTTP port already answers, pass the PID when known so the PS1 does not
+	// spawn a second server. Tray still starts even if PID lookup fails.
+	port := readHTTPPort(dest)
+	if serverListening(port) {
+		if pid := findListeningPID(port); pid > 0 {
+			cmd.Env = append(os.Environ(), fmt.Sprintf("MYGAMES_SERVER_PID=%d", pid))
+		}
+	}
 	var stderr, stdout bytes.Buffer
 	cmd.Stderr = &stderr
 	cmd.Stdout = &stdout

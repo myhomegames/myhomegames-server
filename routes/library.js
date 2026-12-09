@@ -119,9 +119,7 @@ const { resolveTwitchAppCredentialsForServerIgdb } = require("../utils/twitchApp
 const {
   getIGDBAccessToken,
   fetchIGDBGameSummaryAndKeywords,
-  fetchCatalogGameByIgdbId,
 } = require("./igdb");
-const { syncCompanyProfilesAfterGameImport } = require("../utils/catalogCompany");
 
 
 /**
@@ -2434,14 +2432,50 @@ function registerLibraryRoutes(app, requireToken, metadataPath, allGames, update
       writeCacheEntry,
     } = require("../utils/aiIdentifyCache");
     const { buildCompressedFindSkeleton } = require("../utils/pathSkeleton");
-    const { getIGDBAccessToken, runIGDBSearch } = require("./igdb");
-    const { formatIGDBReleaseDate } = require("../utils/dateUtils");
+    const {
+      searchIgdbGamesViaHttp,
+      fetchIgdbGameViaHttp,
+      syncCompanyProfilesViaIgdbHttp,
+      readTwitchApiEnabledSetting,
+    } = require("../utils/igdbCatalogHttp");
 
     const wantsStream =
       req.body?.stream === true ||
       String(req.headers.accept || "").includes("text/event-stream");
 
     let streamStarted = false;
+    /**
+     * Keep proxies/tunnels from idle-closing long AI imports with no progress bytes.
+     * Cloudflare Worker subrequest streams drop around ~100s of silence — ping often.
+     * Do NOT bind stopHeartbeat to req "close": on POST that fires when the body is
+     * consumed, which kills keepalives while the response is still streaming.
+     */
+    let heartbeatTimer = null;
+    function stopHeartbeat() {
+      if (!heartbeatTimer) return;
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+    function writeSsePing() {
+      if (!streamStarted || res.writableEnded || res.destroyed) return false;
+      try {
+        // SSE comment — ignored by clients; resets idle timeouts on the wire.
+        res.write(`: ping ${Date.now()}\n\n`);
+        if (typeof res.flush === "function") res.flush();
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+    function startHeartbeat() {
+      if (!wantsStream || heartbeatTimer) return;
+      // Immediate ping so the first keepalive is not delayed by the interval.
+      if (!writeSsePing()) return;
+      heartbeatTimer = setInterval(() => {
+        if (!writeSsePing()) stopHeartbeat();
+      }, 10_000);
+      if (typeof heartbeatTimer.unref === "function") heartbeatTimer.unref();
+    }
     function beginStream() {
       if (!wantsStream || streamStarted || res.headersSent) return;
       streamStarted = true;
@@ -2451,10 +2485,19 @@ function registerLibraryRoutes(app, requireToken, metadataPath, allGames, update
       res.setHeader("Connection", "keep-alive");
       res.setHeader("X-Accel-Buffering", "no");
       if (typeof res.flushHeaders === "function") res.flushHeaders();
+      // Avoid socket idle timeouts on long AI/IGDB work between SSE events.
+      try {
+        if (req.socket) req.socket.setTimeout(0);
+        if (res.socket) res.socket.setTimeout(0);
+      } catch (_) {
+        /* ignore */
+      }
+      startHeartbeat();
     }
     function emitSse(event, data) {
       if (!wantsStream) return;
       beginStream();
+      if (res.writableEnded || res.destroyed) return;
       res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
       if (typeof res.flush === "function") res.flush();
     }
@@ -2486,6 +2529,7 @@ function registerLibraryRoutes(app, requireToken, metadataPath, allGames, update
       });
     }
     function finishOk(payload) {
+      stopHeartbeat();
       if (wantsStream) {
         emitSse("progress", { phase: "done", current: 1, total: 1, percent: 100 });
         emitSse("done", payload);
@@ -2495,6 +2539,7 @@ function registerLibraryRoutes(app, requireToken, metadataPath, allGames, update
       res.json(payload);
     }
     function finishErr(status, payload) {
+      stopHeartbeat();
       if (wantsStream && streamStarted) {
         emitSse("error", { ...payload, status });
         res.end();
@@ -2502,6 +2547,8 @@ function registerLibraryRoutes(app, requireToken, metadataPath, allGames, update
       }
       res.status(status).json(payload);
     }
+    // Response close = client/proxy gone. Request close on POST fires too early.
+    res.on("close", stopHeartbeat);
 
     const aiConfig = resolveAiIdentifyConfig(process.env, { req });
     if (!aiConfig.enabled) {
@@ -2561,59 +2608,22 @@ function registerLibraryRoutes(app, requireToken, metadataPath, allGames, update
         );
       }
     };
-    // Catalog match is best-effort for titles; launch scripts require IGDB so a
-    // platform id can be written into the executable filename.
-    const { resolveTwitchAppCredentials } = require("../utils/twitchAppCredentials");
-    const resolvedCreds = resolveTwitchAppCredentials(req);
-    const canSearchCatalog = Boolean(resolvedCreds.clientId && resolvedCreds.clientSecret);
-
-    function mapCatalogHits(raw) {
-      return (Array.isArray(raw) ? raw : []).map((game) => {
-        const { releaseDate, releaseDateFull } = formatIGDBReleaseDate(game.first_release_date);
-        return {
-          id: game.id,
-          name: game.name,
-          summary: game.summary || "",
-          cover: game.cover
-            ? `https:${String(game.cover.url || "")
-                .replace("t_thumb", "t_1080p")
-                .replace("t_cover_big", "t_1080p")}`
-            : null,
-          releaseDate,
-          releaseDateFull,
-          first_release_date: game.first_release_date ?? null,
-          genres: game.genres ? game.genres.map((g) => g.name || g).filter(Boolean) : [],
-          platforms: Array.isArray(game.platforms)
-            ? game.platforms
-                .map((p) => {
-                  if (p == null) return null;
-                  if (typeof p === "string" || typeof p === "number") {
-                    return { id: null, name: String(p) };
-                  }
-                  const id = p.id != null ? p.id : null;
-                  const name = p.name != null ? String(p.name) : "";
-                  if (id == null && !name) return null;
-                  return { id, name };
-                })
-                .filter(Boolean)
-            : [],
-          criticRating: game.aggregated_rating ? Math.round(game.aggregated_rating / 10) : null,
-          userRating: game.rating ? Math.round(game.rating / 10) : null,
-        };
-      });
-    }
+    // Catalog enrichment goes through HTTP `/igdb/*` (Worker injects Twitch), same as Add Game.
+    // Import POST itself only needs OpenAI from the proxy — no Twitch headers on this route.
+    const canSearchCatalog = readTwitchApiEnabledSetting(metadataPath);
 
     async function searchCatalog(title, yearHint = null) {
       if (!canSearchCatalog) return [];
-      const accessToken = await getIGDBAccessToken(resolvedCreds.clientId, resolvedCreds.clientSecret);
-      const yearToFilter =
-        Number.isFinite(Number(yearHint)) && Number(yearHint) >= 1970 ? Number(yearHint) : null;
-      let raw = await runIGDBSearch(title, accessToken, resolvedCreds.clientId, yearToFilter);
+      let hits = await searchIgdbGamesViaHttp(req, title, yearHint);
       // If the AI year was wrong/too strict, retry without the year filter.
-      if (yearToFilter != null && (!Array.isArray(raw) || raw.length === 0)) {
-        raw = await runIGDBSearch(title, accessToken, resolvedCreds.clientId, null);
+      if (
+        Number.isFinite(Number(yearHint)) &&
+        Number(yearHint) >= 1970 &&
+        (!Array.isArray(hits) || hits.length === 0)
+      ) {
+        hits = await searchIgdbGamesViaHttp(req, title, null);
       }
-      return mapCatalogHits(raw);
+      return Array.isArray(hits) ? hits : [];
     }
 
     function importCatalogViaHandler(payload) {
@@ -2963,18 +2973,8 @@ function registerLibraryRoutes(app, requireToken, metadataPath, allGames, update
             entry.catalogName = match.name;
           } else {
             try {
-              // Same enrichment path as selecting a game from IGDB search (GET /igdb/game/:id).
-              const accessToken = await getIGDBAccessToken(
-                resolvedCreds.clientId,
-                resolvedCreds.clientSecret
-              );
-              const locale = resolveRequestLocale(req, metadataPath);
-              catalogDetail = await fetchCatalogGameByIgdbId(
-                match.id,
-                accessToken,
-                resolvedCreds.clientId,
-                { locale }
-              );
+              // Same enrichment path as Add Game: GET /igdb/game/:id (via Worker), then import.
+              catalogDetail = await fetchIgdbGameViaHttp(req, match.id);
               const imported = await importCatalogViaHandler({
                 gameId: catalogDetail.id,
                 name: catalogDetail.name,
@@ -3006,13 +3006,11 @@ function registerLibraryRoutes(app, requireToken, metadataPath, allGames, update
                 similarGames: catalogDetail.similarGames,
                 type: catalogDetail.type,
               });
-              // Same post-add company sync as web `syncCompanyProfilesAfterGameImport`.
+              // Same post-add company sync as web, via GET /igdb/company/:id.
               try {
-                await syncCompanyProfilesAfterGameImport(metadataPath, {
+                await syncCompanyProfilesViaIgdbHttp(req, {
                   developers: catalogDetail.developers,
                   publishers: catalogDetail.publishers,
-                  accessToken,
-                  clientId: resolvedCreds.clientId,
                 });
               } catch (companySyncErr) {
                 console.warn(

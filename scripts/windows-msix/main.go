@@ -7,15 +7,24 @@ package main
 import (
 	"bytes"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"syscall"
 	"time"
 	"unsafe"
 )
 
-const errLogName = "MyHomeGames-msix-launcher.log"
+const (
+	errLogName       = "MyHomeGames-msix-launcher.log"
+	instanceMutexName = `Local\MyHomeGames-Server-Tray`
+	defaultHTTPPort  = "4000"
+)
+
+var envPortRe = regexp.MustCompile(`(?m)^\s*(?:HTTP_PORT|PORT)\s*=\s*(\d+)\s*$`)
 
 func showMsg(title, text string) {
 	user32 := syscall.NewLazyDLL("user32.dll")
@@ -94,6 +103,77 @@ func packageDir() (string, error) {
 	return filepath.Dir(exe), nil
 }
 
+// trySingleInstance uses a named Windows mutex so a reboot / crash cannot leave a
+// stale lock file. Returns release + true when this process owns the instance.
+func trySingleInstance() (release func(), ok bool) {
+	kernel32 := syscall.NewLazyDLL("kernel32.dll")
+	createMutex := kernel32.NewProc("CreateMutexW")
+	closeHandle := kernel32.NewProc("CloseHandle")
+	setLastError := kernel32.NewProc("SetLastError")
+	name, err := syscall.UTF16PtrFromString(instanceMutexName)
+	if err != nil {
+		return nil, false
+	}
+	_, _, _ = setLastError.Call(0)
+	handle, _, lastErr := createMutex.Call(0, 0, uintptr(unsafe.Pointer(name)))
+	if handle == 0 {
+		return nil, false
+	}
+	const errorAlreadyExists = syscall.Errno(183)
+	if lastErr == errorAlreadyExists {
+		_, _, _ = closeHandle.Call(handle)
+		return nil, false
+	}
+	return func() { _, _, _ = closeHandle.Call(handle) }, true
+}
+
+func readHTTPPort(dir string) string {
+	for _, name := range []string{"MyHomeGames.env", ".env"} {
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			continue
+		}
+		m := envPortRe.FindSubmatch(data)
+		if len(m) == 2 {
+			return string(m[1])
+		}
+	}
+	return defaultHTTPPort
+}
+
+func serverListening(port string) bool {
+	port = strings.TrimSpace(port)
+	if port == "" {
+		port = defaultHTTPPort
+	}
+	conn, err := net.DialTimeout("tcp", "127.0.0.1:"+port, 400*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
+func findListeningPID(port string) int {
+	port = strings.TrimSpace(port)
+	if port == "" {
+		port = defaultHTTPPort
+	}
+	script := fmt.Sprintf(
+		"$c = Get-NetTCPConnection -LocalPort %s -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1; if ($c) { $c.OwningProcess; exit 0 }; netstat -ano -p tcp 2>$null | ForEach-Object { if ($_ -match 'LISTENING' -and $_ -match ':%s\\s+' -and $_ -match '(\\d+)\\s*$') { $Matches[1]; break } }",
+		port, port,
+	)
+	out, err := exec.Command("powershell.exe", "-NoProfile", "-Command", script).Output()
+	if err != nil {
+		return 0
+	}
+	var pid int
+	if _, err := fmt.Sscanf(strings.TrimSpace(string(out)), "%d", &pid); err != nil || pid <= 0 {
+		return 0
+	}
+	return pid
+}
+
 func main() {
 	dir, err := packageDir()
 	if err != nil {
@@ -106,19 +186,15 @@ func main() {
 		return
 	}
 
-	lockPath := filepath.Join(dataDir(), ".msix-tray.lock")
-	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil {
-		if os.IsExist(err) {
-			showMsg("MyHomeGames Server", "MyHomeGames Server is already running.\nCheck the system tray (near the clock).\n\nIf not, delete:\n"+lockPath)
-			return
-		}
-		showMsg("MyHomeGames Server", "Could not start:\n"+err.Error())
+	// Drop legacy file locks left by older builds (survive reboot and scare users).
+	_ = os.Remove(filepath.Join(dataDir(), ".msix-tray.lock"))
+
+	release, ok := trySingleInstance()
+	if !ok {
+		// Another tray/launcher is already active — exit quietly.
 		return
 	}
-	_, _ = fmt.Fprintf(lf, "%d", os.Getpid())
-	_ = lf.Close()
-	defer func() { _ = os.Remove(lockPath) }()
+	defer release()
 
 	ps1 := filepath.Join(dir, "MyHomeGames-Server-Tray.ps1")
 	if _, err := os.Stat(ps1); err != nil {
@@ -128,27 +204,39 @@ func main() {
 		return
 	}
 
-	// PowerShell is outside the package, so it cannot CreateProcess another exe
-	// under WindowsApps (Win32 error 5, access denied). This entry process can.
-	server, err := startServer(dir)
-	if err != nil {
-		appendErrorLog("Server process", err.Error())
-		showMsg("MyHomeGames Server", "Could not start server:\n"+err.Error()+
-			"\n\nDetails:\n"+filepath.Join(dataDir(), errLogName))
-		return
-	}
-	defer func() {
-		if server.Process != nil {
-			_ = server.Process.Kill()
+	port := readHTTPPort(dir)
+	var server *exec.Cmd
+	env := os.Environ()
+
+	if serverListening(port) {
+		// Already answering — do not spawn a second process; tray attaches by PID/port.
+		if serverPID := findListeningPID(port); serverPID > 0 {
+			env = append(env, fmt.Sprintf("MYGAMES_SERVER_PID=%d", serverPID))
 		}
-	}()
+	} else {
+		// PowerShell is outside the package, so it cannot CreateProcess another exe
+		// under WindowsApps (Win32 error 5, access denied). This entry process can.
+		server, err = startServer(dir)
+		if err != nil {
+			appendErrorLog("Server process", err.Error())
+			showMsg("MyHomeGames Server", "Could not start server:\n"+err.Error()+
+				"\n\nDetails:\n"+filepath.Join(dataDir(), errLogName))
+			return
+		}
+		env = append(env, fmt.Sprintf("MYGAMES_SERVER_PID=%d", server.Process.Pid))
+		defer func() {
+			if server.Process != nil {
+				_ = server.Process.Kill()
+			}
+		}()
+	}
 
 	cmd := exec.Command(
 		"powershell.exe",
 		"-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", ps1,
 	)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), fmt.Sprintf("MYGAMES_SERVER_PID=%d", server.Process.Pid))
+	cmd.Env = env
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	var stderr, stdout bytes.Buffer
 	cmd.Stderr = &stderr
